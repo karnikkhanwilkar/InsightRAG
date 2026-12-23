@@ -3,6 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel
 from typing import Optional, List, Dict
+import logging
 import time
 from datetime import datetime
 from supabase import create_client
@@ -14,6 +15,8 @@ from reranker import Reranker
 from llm import LLMAnswerer
 from file_processor import FileProcessor
 from config import get_settings
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(title="RAG Application API", version="2.0.0")
 
@@ -42,7 +45,7 @@ security = HTTPBearer()
 _supabase_auth_client = create_client(settings.supabase_url, settings.supabase_service_key)
 
 
-async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)) -> Dict:
+def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)) -> Dict:
     """
     Verify the Supabase JWT and extract user info.
     Returns dict with 'sub' (user_id) and 'email'.
@@ -61,9 +64,9 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(s
         }
     except HTTPException:
         raise
-    except Exception as e:
-        print(f"Auth error: {e}")
-        raise HTTPException(status_code=401, detail=f"Authentication failed: {str(e)}")
+    except Exception:
+        logger.warning("Token verification failed", exc_info=True)
+        raise HTTPException(status_code=401, detail="Authentication failed")
 
 
 class IngestTextRequest(BaseModel):
@@ -109,8 +112,13 @@ async def root():
     }
 
 
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
 @app.post("/ingest")
-async def ingest(
+def ingest(
     text: Optional[str] = Form(None),
     source_name: Optional[str] = Form("pasted_text"),
     file: Optional[UploadFile] = File(None),
@@ -125,7 +133,8 @@ async def ingest(
 
     try:
         if file:
-            file_content = await file.read()
+            # Read one byte past the limit, so a huge upload is never loaded in full
+            file_content = file.file.read(settings.max_file_size_bytes + 1)
             if len(file_content) > settings.max_file_size_bytes:
                 raise HTTPException(
                     status_code=413,
@@ -167,12 +176,13 @@ async def ingest(
         raise
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Internal error: {str(e)}")
+    except Exception:
+        logger.exception("Could not process this document")
+        raise HTTPException(status_code=500, detail="Could not process this document. Please try again.")
 
 
 @app.post("/query", response_model=QueryResponse)
-async def query(request: QueryRequest, current_user: Dict = Depends(get_current_user)):
+def query(request: QueryRequest, current_user: Dict = Depends(get_current_user)):
     """
     Query the knowledge base and get an answer with citations.
     Requires authentication. Deducts credits based on tokens used.
@@ -195,11 +205,6 @@ async def query(request: QueryRequest, current_user: Dict = Depends(get_current_
                 detail="No credits remaining. Credits refresh every 48 hours."
             )
 
-        print(f"\n=== QUERY DEBUG ===")
-        print(f"User: {current_user['email']}")
-        print(f"Credits remaining: {profile['credits_remaining']}")
-        print(f"Question: {request.question}")
-
         query_embedding = embedder.embed_query(request.question)
 
         retrieved_docs = db.similarity_search(
@@ -208,11 +213,8 @@ async def query(request: QueryRequest, current_user: Dict = Depends(get_current_
             top_k=settings.top_k_retrieval,
             source_filter=request.source_filter
         )
-        print(f"Retrieved {len(retrieved_docs)} documents for user")
 
         if not retrieved_docs:
-            all_sources = db.get_all_sources(user_id)
-            print(f"Available sources for user: {all_sources}")
             return QueryResponse(
                 answer="I couldn't find relevant information in your documents. Please upload documents first.",
                 citations=[],
@@ -234,86 +236,68 @@ async def query(request: QueryRequest, current_user: Dict = Depends(get_current_
             reranked_docs
         )
 
-        total_tokens = input_tokens + output_tokens
-        elapsed_ms = int((time.time() - start_time) * 1000)
-
-        credit_result = db.deduct_credits(user_id, total_tokens, request.question)
-
         no_info_indicators = [
             "couldn't find relevant information",
             "don't have information",
             "no information available",
             "not mentioned in the documents"
         ]
-
         answer_lower = answer.lower()
-        has_no_info = any(indicator in answer_lower for indicator in no_info_indicators)
-
         warning = None
-        if has_no_info:
-            print("Context not relevant. Attempting general knowledge answer...")
-            general_answer, _, gen_input_tokens, gen_output_tokens = llm.generate_answer_with_general_knowledge(
+
+        if any(indicator in answer_lower for indicator in no_info_indicators):
+            answer, citations, general_input, general_output = llm.generate_answer_with_general_knowledge(
                 request.question
             )
-
-            gen_total_tokens = gen_input_tokens + gen_output_tokens
-            if gen_total_tokens > 0:
-                gen_credit_result = db.deduct_credits(user_id, gen_total_tokens, f"[general] {request.question}")
-                credit_result["credits_remaining"] = gen_credit_result["credits_remaining"]
-                credit_result["credits_deducted"] += gen_credit_result["credits_deducted"]
-
+            input_tokens += general_input
+            output_tokens += general_output
             warning = "⚠️ Your documents don't contain specific information about this query. This answer is generated from general AI knowledge."
 
-            return QueryResponse(
-                answer=general_answer,
-                citations=citations,
-                latency_ms=elapsed_ms,
-                input_tokens=gen_input_tokens,
-                output_tokens=gen_output_tokens,
-                warning=warning,
-                credits_remaining=credit_result["credits_remaining"],
-                credits_deducted=credit_result["credits_deducted"]
-            )
+        # Charged only after an answer exists, so a failed request costs nothing
+        credit_result = db.deduct_credits(user_id, input_tokens + output_tokens, request.question)
 
         return QueryResponse(
             answer=answer,
             citations=citations,
-            latency_ms=elapsed_ms,
+            latency_ms=int((time.time() - start_time) * 1000),
             input_tokens=input_tokens,
             output_tokens=output_tokens,
-            warning=None,
+            warning=warning,
             credits_remaining=credit_result["credits_remaining"],
             credits_deducted=credit_result["credits_deducted"]
         )
 
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error processing query: {str(e)}")
+    except Exception:
+        logger.exception("Could not answer this question")
+        raise HTTPException(status_code=500, detail="Could not answer this question. Please try again.")
 
 
 @app.get("/sources")
-async def get_sources(current_user: Dict = Depends(get_current_user)):
+def get_sources(current_user: Dict = Depends(get_current_user)):
     """Get all unique sources for the authenticated user."""
     try:
         sources = db.get_all_sources(current_user["sub"])
         return {"sources": sources, "count": len(sources)}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error retrieving sources: {str(e)}")
+    except Exception:
+        logger.exception("Could not load sources")
+        raise HTTPException(status_code=500, detail="Could not load sources")
 
 
 @app.get("/sources/details")
-async def get_source_details(current_user: Dict = Depends(get_current_user)):
+def get_source_details(current_user: Dict = Depends(get_current_user)):
     """Get detailed info about each source (chunk count, dates) for the authenticated user."""
     try:
         details = db.get_source_details(current_user["sub"])
         return {"sources": details, "count": len(details)}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error retrieving source details: {str(e)}")
+    except Exception:
+        logger.exception("Could not load source details")
+        raise HTTPException(status_code=500, detail="Could not load source details")
 
 
 @app.delete("/sources/{source_name}")
-async def delete_source(source_name: str, current_user: Dict = Depends(get_current_user)):
+def delete_source(source_name: str, current_user: Dict = Depends(get_current_user)):
     """Delete all chunks for a specific source for the authenticated user."""
     user_id = current_user["sub"]
     try:
@@ -327,12 +311,13 @@ async def delete_source(source_name: str, current_user: Dict = Depends(get_curre
         return {"message": f"Source '{source_name}' deleted successfully"}
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error deleting source: {str(e)}")
+    except Exception:
+        logger.exception("Could not delete this source")
+        raise HTTPException(status_code=500, detail="Could not delete this source")
 
 
 @app.get("/auth/profile")
-async def get_profile(current_user: Dict = Depends(get_current_user)):
+def get_profile(current_user: Dict = Depends(get_current_user)):
     """Get the authenticated user's profile including credits."""
     try:
         profile = db.get_user_profile(current_user["sub"])
@@ -349,18 +334,20 @@ async def get_profile(current_user: Dict = Depends(get_current_user)):
         }
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error: {str(e)}")
+    except Exception:
+        logger.exception("Could not load your account data")
+        raise HTTPException(status_code=500, detail="Could not load your account data")
 
 
 @app.get("/auth/credits-history")
-async def get_credits_history(current_user: Dict = Depends(get_current_user)):
+def get_credits_history(current_user: Dict = Depends(get_current_user)):
     """Get credit transaction history for the authenticated user."""
     try:
         history = db.get_credit_history(current_user["sub"])
         return {"transactions": history}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error: {str(e)}")
+    except Exception:
+        logger.exception("Could not load your account data")
+        raise HTTPException(status_code=500, detail="Could not load your account data")
 
 
 if __name__ == "__main__":

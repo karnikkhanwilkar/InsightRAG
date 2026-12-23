@@ -99,7 +99,21 @@ class TextChunker:
         """Split text into sentences."""
         # Simple sentence splitter
         sentences = re.split(r'(?<=[.!?])\s+', text)
-        return [s.strip() for s in sentences if s.strip()]
+        result = []
+        for sentence in sentences:
+            sentence = sentence.strip()
+            if not sentence:
+                continue
+            tokens = self.encoder.encode(sentence)
+            # Text without punctuation can exceed a whole chunk, so cut it by tokens.
+            # Leave room for the overlap that is added to the next chunk.
+            limit = self.chunk_size - self.overlap
+            if len(tokens) <= limit:
+                result.append(sentence)
+            else:
+                for i in range(0, len(tokens), limit):
+                    result.append(self.encoder.decode(tokens[i:i + limit]))
+        return result
     
     def _get_overlap_text(self, current_chunk: str, new_text: str) -> str:
         """Get overlap text from current chunk to maintain context."""

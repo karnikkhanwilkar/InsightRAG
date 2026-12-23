@@ -17,7 +17,7 @@ class Settings(BaseSettings):
     embedding_model: str = "models/gemini-embedding-001"
     embedding_dimension: int = 768
     rerank_model: str = "rerank-english-v3.0"
-    llm_model: str = "models/gemini-2.5-flash"
+    llm_model: str = "models/gemini-3.5-flash-lite"
     
     # Chunking parameters
     chunk_size: int = 1000

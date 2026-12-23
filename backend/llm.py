@@ -1,14 +1,28 @@
-from google import genai
+import re
 from typing import List, Dict, Tuple
+
+from google import genai
+
 from config import get_settings
-import tiktoken
 
 
 class LLMAnswerer:
     def __init__(self):
         self.settings = get_settings()
         self.client = genai.Client(api_key=self.settings.google_api_key)
-        self.encoder = tiktoken.get_encoding("cl100k_base")
+
+    def _generate(self, prompt: str) -> Tuple[str, int, int]:
+        """Call Gemini. Returns the text and the token counts Gemini reports."""
+        response = self.client.models.generate_content(
+            model=self.settings.llm_model,
+            contents=prompt
+        )
+        if not response.text:
+            raise RuntimeError("Gemini returned an empty response")
+        usage = response.usage_metadata
+        input_tokens = (usage.prompt_token_count or 0) if usage else 0
+        total_tokens = (usage.total_token_count or 0) if usage else 0
+        return response.text, input_tokens, max(0, total_tokens - input_tokens)
     
     def generate_answer(self, query: str, context_docs: List[Dict]) -> Tuple[str, List[Dict], int, int]:
         """
@@ -17,8 +31,8 @@ class LLMAnswerer:
         Returns:
             - answer: The generated answer with inline citations
             - citations: List of cited documents with their reference numbers
-            - input_tokens: Estimated input tokens
-            - output_tokens: Estimated output tokens
+            - input_tokens: Input tokens reported by Gemini
+            - output_tokens: Output tokens reported by Gemini
         """
         if not context_docs:
             return "I couldn't find relevant information in the provided documents.", [], 0, 0
@@ -29,28 +43,10 @@ class LLMAnswerer:
         # Create prompt
         prompt = self._create_prompt(query, context)
         
-        # Count input tokens
-        input_tokens = len(self.encoder.encode(prompt))
-        
-        # Generate response
-        try:
-            response = self.client.models.generate_content(
-                model=self.settings.llm_model,
-                contents=prompt
-            )
-            answer = response.text
-            
-            # Count output tokens
-            output_tokens = len(self.encoder.encode(answer))
-            
-            # Extract citations used in the answer
-            citations = self._extract_citations(answer, context_docs)
-            
-            return answer, citations, input_tokens, output_tokens
-        except Exception as e:
-            print(f"LLM error: {e}")
-            return f"Error generating answer: {str(e)}", [], input_tokens, 0
-    
+        answer, input_tokens, output_tokens = self._generate(prompt)
+        citations = self._extract_citations(answer, context_docs)
+        return answer, citations, input_tokens, output_tokens
+
     def _build_context(self, docs: List[Dict]) -> str:
         """Build numbered context from documents."""
         context_parts = []
@@ -86,8 +82,6 @@ ANSWER:"""
     
     def _extract_citations(self, answer: str, docs: List[Dict]) -> List[Dict]:
         """Extract citation numbers from answer and map to documents."""
-        import re
-        
         # Find all citation numbers in the answer
         citation_numbers = set(re.findall(r'\[(\d+)\]', answer))
         
@@ -113,8 +107,8 @@ ANSWER:"""
         Returns:
             - answer: The generated answer from general knowledge
             - citations: Empty list (no citations for general knowledge)
-            - input_tokens: Estimated input tokens
-            - output_tokens: Estimated output tokens
+            - input_tokens: Input tokens reported by Gemini
+            - output_tokens: Output tokens reported by Gemini
         """
         # Create prompt for general knowledge
         prompt = f"""You are a helpful AI assistant. Answer the following question using your general knowledge.
@@ -130,25 +124,5 @@ QUESTION: {query}
 
 ANSWER:"""
         
-        # Count input tokens
-        input_tokens = len(self.encoder.encode(prompt))
-        
-        # Generate response
-        try:
-            response = self.client.models.generate_content(
-                model=self.settings.llm_model,
-                contents=prompt
-            )
-            answer = response.text
-            
-            # Count output tokens
-            output_tokens = len(self.encoder.encode(answer))
-            
-            return answer, [], input_tokens, output_tokens
-        except Exception as e:
-            print(f"LLM error in general knowledge: {e}")
-            return f"I apologize, but I encountered an error generating an answer: {str(e)}", [], input_tokens, 0
-    
-    def count_tokens(self, text: str) -> int:
-        """Count tokens in text."""
-        return len(self.encoder.encode(text))
+        answer, input_tokens, output_tokens = self._generate(prompt)
+        return answer, [], input_tokens, output_tokens

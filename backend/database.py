@@ -1,7 +1,12 @@
-from supabase import create_client, Client
-from typing import List, Dict, Optional
-from config import get_settings
+import logging
 import uuid
+from typing import List, Dict, Optional
+
+from supabase import create_client, Client
+
+from config import get_settings
+
+logger = logging.getLogger(__name__)
 
 
 class VectorDatabase:
@@ -15,10 +20,7 @@ class VectorDatabase:
     
     def delete_by_source(self, source: str, user_id: str):
         """Delete all documents with the given source for a specific user."""
-        try:
-            self.client.table(self.table_name).delete().eq("source", source).eq("user_id", user_id).execute()
-        except Exception as e:
-            print(f"Error deleting documents: {e}")
+        self.client.table(self.table_name).delete().eq("source", source).eq("user_id", user_id).execute()
     
     def upsert_documents(self, chunks: List[Dict], embeddings: List[List[float]], user_id: str):
         """
@@ -58,50 +60,19 @@ class VectorDatabase:
     
     def similarity_search(self, query_embedding: List[float], user_id: str, top_k: int = 8, source_filter: Optional[List[str]] = None) -> List[Dict]:
         """
-        Perform similarity search using pgvector, filtered to user's documents only.
-        Optionally filter by specific source names.
+        Search the user's own chunks by cosine similarity.
+        The source filter runs inside the SQL query, before the top_k limit.
         """
-        try:
-            result = self.client.rpc(
-                "match_documents",
-                {
-                    "query_embedding": query_embedding,
-                    "match_threshold": 0.0,
-                    "match_count": top_k,
-                    "p_user_id": user_id
-                }
-            ).execute()
-            
-            print(f"DEBUG: RPC call completed")
-            print(f"DEBUG: Similarity search returned {len(result.data) if result.data else 0} results")
-            
-            if result.data and len(result.data) > 0:
-                # Apply source filter if provided
-                if source_filter:
-                    result.data = [doc for doc in result.data if doc.get("source") in source_filter]
-                    print(f"DEBUG: After source filter, {len(result.data)} results remain")
-                return result.data
-            
-            print("WARNING: RPC returned 0 results for user")
-            return []
-            
-        except Exception as e:
-            print(f"ERROR in similarity_search RPC: {e}")
-            # Fallback: Get user's documents
-            try:
-                query = self.client.table(self.table_name).select("*").eq("user_id", user_id)
-                if source_filter:
-                    query = query.in_("source", source_filter)
-                all_docs = query.execute()
-                if all_docs.data and len(all_docs.data) > 0:
-                    print(f"DEBUG: Fallback found {len(all_docs.data)} documents for user")
-                    return all_docs.data[:top_k]
-                else:
-                    print("ERROR: No documents in database for this user!")
-                    return []
-            except Exception as e2:
-                print(f"ERROR in fallback: {e2}")
-                return []
+        result = self.client.rpc(
+            "match_documents",
+            {
+                "query_embedding": query_embedding,
+                "p_user_id": user_id,
+                "match_count": top_k,
+                "p_sources": source_filter or None
+            }
+        ).execute()
+        return result.data or []
     
     def get_all_sources(self, user_id: str) -> List[str]:
         """Get all unique sources for a specific user."""
@@ -138,14 +109,9 @@ class VectorDatabase:
     
     def get_user_profile(self, user_id: str) -> Optional[Dict]:
         """Get user profile, refreshing credits if 48 hours have passed."""
-        # First refresh credits if needed via DB function
-        try:
-            self.client.rpc("refresh_credits_if_needed", {"p_user_id": user_id}).execute()
-        except Exception as e:
-            print(f"Warning: Could not refresh credits: {e}")
-        
-        result = self.client.table("user_profiles").select("*").eq("id", user_id).single().execute()
-        return result.data if result.data else None
+        self.client.rpc("refresh_credits_if_needed", {"p_user_id": user_id}).execute()
+        result = self.client.table("user_profiles").select("*").eq("id", user_id).limit(1).execute()
+        return result.data[0] if result.data else None
     
     def deduct_credits(self, user_id: str, tokens_used: int, question_preview: str) -> Dict:
         """
@@ -154,31 +120,23 @@ class VectorDatabase:
         """
         credits_deducted = tokens_used / self.settings.tokens_per_credit
         
-        # Get current credits
-        profile = self.get_user_profile(user_id)
-        if not profile:
+        # One SQL function updates the balance and logs it, so parallel queries
+        # cannot overwrite each other's deduction
+        result = self.client.rpc(
+            "deduct_credits",
+            {
+                "p_user_id": user_id,
+                "p_tokens": tokens_used,
+                "p_credits": credits_deducted,
+                "p_question": (question_preview or "")[:100]
+            }
+        ).execute()
+        if result.data is None:
             raise ValueError("User profile not found")
-        
-        current_credits = profile["credits_remaining"]
-        new_credits = max(0, current_credits - credits_deducted)
-        
-        # Update credits
-        self.client.table("user_profiles").update({
-            "credits_remaining": new_credits
-        }).eq("id", user_id).execute()
-        
-        # Log transaction
-        self.client.table("credit_transactions").insert({
-            "user_id": user_id,
-            "tokens_used": tokens_used,
-            "credits_deducted": round(credits_deducted, 4),
-            "credits_remaining_after": round(new_credits, 4),
-            "question_preview": question_preview[:100] if question_preview else ""
-        }).execute()
         
         return {
             "credits_deducted": round(credits_deducted, 4),
-            "credits_remaining": round(new_credits, 4)
+            "credits_remaining": round(float(result.data), 4)
         }
     
     def get_credit_history(self, user_id: str, limit: int = 20) -> List[Dict]:
@@ -198,5 +156,5 @@ class VectorDatabase:
             self.client.table("user_profiles").update({
                 "storage_used_bytes": total_bytes
             }).eq("id", user_id).execute()
-        except Exception as e:
-            print(f"Warning: Could not update storage: {e}")
+        except Exception:
+            logger.exception("Could not update storage usage")

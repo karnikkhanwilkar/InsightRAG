@@ -1,6 +1,10 @@
+import logging
+
 import cohere
 from typing import List, Dict
 from config import get_settings
+
+logger = logging.getLogger(__name__)
 
 
 class Reranker:
@@ -35,7 +39,7 @@ class Reranker:
                 reranked_docs.append(doc)
             
             return reranked_docs
-        except Exception as e:
-            print(f"Reranking error: {e}")
-            # Fallback: return top documents as-is
+        except Exception:
+            # Vector search order is still a sensible ranking, so degrade instead of failing
+            logger.exception("Reranking failed, using vector search order")
             return documents[:top_k]

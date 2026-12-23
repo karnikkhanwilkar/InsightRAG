@@ -108,8 +108,6 @@ function MainApp() {
         responseTime,
         chunksCount: response.citations?.length || 0,
         tokensUsed: (response.input_tokens || 0) + (response.output_tokens || 0),
-        reranker: 'Cohere',
-        llm: 'Gemini 2.0',
         creditsDeducted: response.credits_deducted,
       });
     } catch (err) {
@@ -234,7 +232,7 @@ function MainApp() {
             animate={{ opacity: 1 }}
             transition={{ delay: 0.5 }}
           >
-            Built without lorem ipsum
+            InsightRAG by Karnik Khanwilkar
           </motion.p>
         </footer>
       </div>

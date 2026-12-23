@@ -1,4 +1,4 @@
-from PyPDF2 import PdfReader
+from pypdf import PdfReader
 from typing import Optional
 import io
 
@@ -13,7 +13,7 @@ class FileProcessor:
             
             text = ""
             for page in pdf_reader.pages:
-                text += page.extract_text() + "\n\n"
+                text += (page.extract_text() or "") + "\n\n"
             
             return text.strip()
         except Exception as e:

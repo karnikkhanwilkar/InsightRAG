@@ -34,18 +34,6 @@ CREATE TRIGGER on_auth_user_created
 
 ALTER TABLE user_profiles ENABLE ROW LEVEL SECURITY;
 
-CREATE POLICY "Users can read own profile"
-    ON user_profiles FOR SELECT
-    USING (auth.uid() = id);
-
-CREATE POLICY "Users can update own profile"
-    ON user_profiles FOR UPDATE
-    USING (auth.uid() = id);
-
-CREATE POLICY "Service role full access"
-    ON user_profiles FOR ALL
-    USING (auth.role() = 'service_role');
-
 -- ============================================
 -- DOCUMENTS TABLE (with user_id)
 -- ============================================
@@ -67,65 +55,35 @@ CREATE INDEX IF NOT EXISTS idx_documents_user_id ON documents(user_id);
 
 ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
 
-CREATE POLICY "Users can read own documents"
-    ON documents FOR SELECT
-    USING (auth.uid() = user_id);
-
-CREATE POLICY "Users can insert own documents"
-    ON documents FOR INSERT
-    WITH CHECK (auth.uid() = user_id);
-
-CREATE POLICY "Users can delete own documents"
-    ON documents FOR DELETE
-    USING (auth.uid() = user_id);
-
-CREATE POLICY "Service role full access on documents"
-    ON documents FOR ALL
-    USING (auth.role() = 'service_role');
-
--- Vector similarity search function (with user_id filter)
+-- Similarity search over one user's chunks.
+-- There is no approximate (ivfflat/hnsw) index on purpose: those pick candidates
+-- before the user and source filters run, so they can miss a user's best chunks.
+-- idx_documents_user_id narrows the rows first, then the distance is exact.
 CREATE OR REPLACE FUNCTION match_documents (
     query_embedding vector(768),
-    match_threshold FLOAT DEFAULT 0.0,
+    p_user_id UUID,
     match_count INT DEFAULT 8,
-    p_user_id UUID DEFAULT NULL
+    p_sources TEXT[] DEFAULT NULL
 )
 RETURNS TABLE (
     id UUID,
     content TEXT,
-    embedding vector(768),
     source TEXT,
     title TEXT,
     section TEXT,
     chunk_index INTEGER,
-    created_at TIMESTAMP WITH TIME ZONE,
     similarity FLOAT
 )
-LANGUAGE plpgsql
+LANGUAGE sql STABLE
 AS $$
-BEGIN
-    RETURN QUERY
-    SELECT
-        documents.id,
-        documents.content,
-        documents.embedding,
-        documents.source,
-        documents.title,
-        documents.section,
-        documents.chunk_index,
-        documents.created_at,
-        1 - (documents.embedding <=> query_embedding) AS similarity
-    FROM documents
-    WHERE 1 - (documents.embedding <=> query_embedding) > match_threshold
-      AND (p_user_id IS NULL OR documents.user_id = p_user_id)
-    ORDER BY documents.embedding <=> query_embedding
+    SELECT d.id, d.content, d.source, d.title, d.section, d.chunk_index,
+           1 - (d.embedding <=> query_embedding) AS similarity
+    FROM documents d
+    WHERE d.user_id = p_user_id
+      AND (p_sources IS NULL OR d.source = ANY (p_sources))
+    ORDER BY d.embedding <=> query_embedding
     LIMIT match_count;
-END;
 $$;
-
-CREATE INDEX IF NOT EXISTS idx_documents_embedding ON documents 
-USING ivfflat (embedding vector_cosine_ops)
-WITH (lists = 10);
 
 -- ============================================
 -- CREDIT TRANSACTIONS TABLE
@@ -145,39 +103,64 @@ CREATE INDEX IF NOT EXISTS idx_credit_transactions_created_at ON credit_transact
 
 ALTER TABLE credit_transactions ENABLE ROW LEVEL SECURITY;
 
-CREATE POLICY "Users can read own transactions"
-    ON credit_transactions FOR SELECT
-    USING (auth.uid() = user_id);
-
-CREATE POLICY "Service role full access on credit_transactions"
-    ON credit_transactions FOR ALL
-    USING (auth.role() = 'service_role');
-
 -- ============================================
 -- CREDIT REFRESH FUNCTION (48 hours)
 -- ============================================
 CREATE OR REPLACE FUNCTION refresh_credits_if_needed(p_user_id UUID)
+RETURNS VOID
+LANGUAGE sql
+AS $$
+    UPDATE user_profiles
+    SET credits_remaining = 5.0,
+        credits_last_refreshed_at = NOW()
+    WHERE id = p_user_id
+      AND (credits_last_refreshed_at IS NULL
+           OR credits_last_refreshed_at <= NOW() - INTERVAL '48 hours');
+$$;
+
+-- Deducts credits and logs the transaction in one step. Returns the new balance,
+-- or NULL when the user has no profile.
+CREATE OR REPLACE FUNCTION deduct_credits(
+    p_user_id UUID,
+    p_tokens INTEGER,
+    p_credits FLOAT,
+    p_question TEXT
+)
 RETURNS FLOAT
 LANGUAGE plpgsql
-SECURITY DEFINER
 AS $$
 DECLARE
-    v_credits FLOAT;
-    v_last_refreshed TIMESTAMP WITH TIME ZONE;
+    v_remaining FLOAT;
 BEGIN
-    SELECT credits_remaining, credits_last_refreshed_at
-    INTO v_credits, v_last_refreshed
-    FROM user_profiles
-    WHERE id = p_user_id;
+    UPDATE user_profiles
+    SET credits_remaining = GREATEST(0, credits_remaining - p_credits)
+    WHERE id = p_user_id
+    RETURNING credits_remaining INTO v_remaining;
 
-    IF v_last_refreshed IS NULL OR (NOW() - v_last_refreshed) >= INTERVAL '48 hours' THEN
-        UPDATE user_profiles
-        SET credits_remaining = 5.0,
-            credits_last_refreshed_at = TIMEZONE('utc', NOW())
-        WHERE id = p_user_id;
-        RETURN 5.0;
+    IF NOT FOUND THEN
+        RETURN NULL;
     END IF;
 
-    RETURN v_credits;
+    INSERT INTO credit_transactions
+        (user_id, tokens_used, credits_deducted, credits_remaining_after, question_preview)
+    VALUES (p_user_id, p_tokens, p_credits, v_remaining, p_question);
+
+    RETURN v_remaining;
 END;
 $$;
+
+-- ============================================
+-- ACCESS
+-- ============================================
+-- The browser uses Supabase only to sign in. All data goes through the backend,
+-- which uses the service role. Row level security is on with no policies, so the
+-- public key cannot read or change any row (including a user's own credits).
+REVOKE ALL ON user_profiles, documents, credit_transactions FROM anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON user_profiles, documents, credit_transactions TO service_role;
+
+REVOKE EXECUTE ON FUNCTION match_documents(vector, UUID, INT, TEXT[]) FROM PUBLIC, anon, authenticated;
+REVOKE EXECUTE ON FUNCTION refresh_credits_if_needed(UUID) FROM PUBLIC, anon, authenticated;
+REVOKE EXECUTE ON FUNCTION deduct_credits(UUID, INTEGER, FLOAT, TEXT) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION match_documents(vector, UUID, INT, TEXT[]) TO service_role;
+GRANT EXECUTE ON FUNCTION refresh_credits_if_needed(UUID) TO service_role;
+GRANT EXECUTE ON FUNCTION deduct_credits(UUID, INTEGER, FLOAT, TEXT) TO service_role;
